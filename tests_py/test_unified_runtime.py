@@ -128,3 +128,45 @@ def test_corrupt_artifacts_preserve_fallback_provenance(active):
     assert row["regression_run_id"] is row["classifier_run_id"] is None
     assert row["classification_source"] == "regression_threshold"
     assert row["fallback_used"] and row["classifier_predicted_class"] is None
+
+
+def test_seven_day_binding_and_cached_row_revalidation(active):
+    client, _, cls = active
+    a, _, _ = sample("logistic_regression")
+    contract = dict(classification_contract=u.CLASSIFICATION_CONTRACT, trained_horizons=list(range(1, 8)))
+    a.update(contract)
+    cls["model_params"].update(contract, validated_horizons=list(range(1, 8)))
+    # Make the predicted class depend only on days ahead, across the same origin.
+    a["mean"] = [0.] * len(COLS)
+    a["scale"] = [1.] * len(COLS)
+    a["coef"] = np.zeros((5, len(COLS))).tolist()
+    a["coef"][4][COLS.index("forecast_horizon_days")] = 1.
+    a["intercept"] = [3.5, 0., 0., 0., 0.]
+    blob = encode_artifact(a)
+    cls.update(runtime_artifact_sha256=hashlib.sha256(blob).hexdigest(),runtime_artifact_byte_size=len(blob))
+    client.storage = SimpleNamespace(from_=lambda bucket:SimpleNamespace(download=lambda key:
+        blob if key == "logistic_regression" else sample("xgboost")[2]))
+    rows = forecast.make_forecasts(client, horizon=8)
+    assert [r["classifier_predicted_class"] for r in rows[:7]] == [1,1,1,5,5,5,5]
+    assert all(r["classifier_run_id"] == RUN for r in rows[:7])
+    assert rows[7]["classification_source"] == "regression_threshold"
+    cls["model_params"]["validated_horizons"] = [1]
+    assert all(r["classifier_run_id"] is None for r in forecast.make_forecasts(client, horizon=7))
+
+
+def test_rf_b_requires_explicit_matching_contract_on_both_sides():
+    a, row, _ = sample("logistic_regression")
+    a.update(model_family="random_forest",artifact_schema="portable-tree-ensemble-v1")
+    row.update(serving_model_family="random_forest",model_name="rf-b-grid-no-smote-v1")
+    params = row["model_params"]
+    params.update(serving_model_family="random_forest",runtime_kind=a["artifact_schema"],
+                  trained_horizons=list(range(1,8)),validated_horizons=list(range(1,8)))
+    assert u.classifier_supports(row,a,1)
+    assert not u.classifier_supports(row,a,7)
+    params.update(classification_contract=u.CLASSIFICATION_CONTRACT)
+    assert not u.classifier_supports(row,a,7)
+    a.update(classification_contract=u.CLASSIFICATION_CONTRACT,trained_horizons=list(range(1,8)))
+    assert all(u.classifier_supports(row,a,h) for h in range(1,8))
+    for bad in [dict(run_id="different"),dict(trained_horizons=[1]),dict(feature_cols=COLS[::-1]),
+                dict(threshold_version="unknown"),dict(classification_contract="unsupported")]:
+        assert not u.classifier_supports(row, {**a,**bad},7)

@@ -33,8 +33,14 @@ def build_evidence(files, graphs=True):
     hcol, pid = "forecast_horizon_days", "province_id"
     reg_names = [reg.iloc[0].original, reg.iloc[0].challenger, ref]
     cls_names = [cls.original, cls.challenger, ref]
+    cls_horizons = config.get("classification_horizons", [1])
+    if cls_horizons not in ([1], list(range(1, 8))):
+        raise ValueError("Unexpected classification horizons")
+    multi = len(cls_horizons) == 7
+    scope_label = "D+1 ถึง D+7" if multi else "D+1"
+    threshold = "Regression threshold"
     result, rr, cc, pc, cm, events, scope, local = {}, [], [], [], [], [], [], []
-    colors = ["#155A76", "#C45C27", "#63758C"]
+    colors = ["#155A76", "#C45C27", "#63758C", "#508659"]
 
     def csv(name, rows):
         result["evidence/"+name+".csv"] = pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig")
@@ -55,7 +61,7 @@ def build_evidence(files, graphs=True):
         prefix = "Validation" if part == "validation" else "Historical test (descriptive)"
         r = read(part+"_regression_pairs.csv.gz")
         c = read(part+"_classification_pairs.csv.gz")
-        for f, task, horizons in [(r,"regression",range(1,8)), (c,"classification",[1])]:
+        for f, task, horizons in [(r,"regression",range(1,8)), (c,"classification",cls_horizons)]:
             target = pd.to_datetime(f.target_date)
             origins = pd.to_datetime(f.date)
             if (f.duplicated([pid,"date",hcol]).any() or f.isna().any().any()
@@ -67,11 +73,25 @@ def build_evidence(files, graphs=True):
                     raise ValueError("Missing province or date")
                 scope.append(dict(partition=part,task=task,horizon=h,rows=len(g),
                                   first_origin=g.date.min(),last_origin=g.date.max(),last_target=g.target_date.max()))
-        if not r[r[hcol]==1][[pid,"date"]].sort_values([pid,"date"]).reset_index(drop=True).equals(
-                c[[pid,"date"]].sort_values([pid,"date"]).reset_index(drop=True)):
-            raise ValueError("Unmatched D+1 dates")
+        keys = [pid, "date", "target_date", hcol]
+        aligned = r.loc[r[hcol].isin(cls_horizons), keys].sort_values(keys).reset_index(drop=True)
+        if not aligned.equals(c[keys].sort_values(keys).reset_index(drop=True)):
+            raise ValueError("Unmatched regression and classification keys")
         r["selected_model"] = r[pid].map(reg.winner)
         r[selected] = np.where(r.selected_model == reg_names[0], r[reg_names[0]], r[reg_names[1]])
+        if multi:
+            def class_ids(values):
+                if not np.isfinite(values).all():
+                    raise ValueError("Nonfinite reference")
+                return 1 + np.searchsorted([15., 25., 37.5, 75.], values, side="left")
+            paired = r[keys].copy()
+            paired[threshold] = class_ids(r[selected])
+            paired["expected_label"] = class_ids(r.target_pm25)
+            paired["expected_baseline"] = class_ids(r[ref])
+            c = c.merge(paired, on=keys, validate="one_to_one")
+            if not (c.expected_label.eq(c.target_air_quality_class).all()
+                    and c.expected_baseline.eq(c[ref]).all()):
+                raise ValueError("Mismatched class targets or persistence")
         r["error"] = r[selected] - r.target_pm25
         result[f"evidence/{part}_selected_pairs.csv.gz"] = gzip.compress(r.to_csv(index=False).encode(),mtime=0)
         for province, g in r.groupby(pid):
@@ -92,50 +112,54 @@ def build_evidence(files, graphs=True):
                                bias=e.mean(),high_count=high.sum(),
                                high_mae=np.abs(e[high]).mean() if high.any() else None,
                                high_bias=e[high].mean() if high.any() else None))
+        methods = cls_names + ([threshold] if multi else [])
+        nrows = len(cls_horizons)
         if graphs:
-            fig, axes = plt.subplots(1,3,figsize=(12,3.8),layout="constrained")
-            bars, bx = plt.subplots(1,3,figsize=(12,3.7),layout="constrained")
-            fig.suptitle(prefix+"  |  D+1  ·  Reference rows and predicted columns  ·  "+uid[:8])
-            bars.suptitle(prefix+"  |  D+1  ·  Class scores  ·  "+uid[:8])
-        truth = c.target_air_quality_class.to_numpy()
-        f1s = {}
-        for j,name in enumerate(cls_names):
-            pred = c[name].to_numpy()
-            labels = [1,2,3,4,5]
-            if not set(truth).union(pred).issubset(labels):
-                raise ValueError("Invalid class")
-            matrix = confusion_matrix(truth,pred,labels=labels)
-            pr,rc,f1,n = precision_recall_fscore_support(truth,pred,labels=labels,zero_division=0)
-            f1s[name] = f1.mean()
-            cc.append(dict(partition=part,model=name,selected=name==cls.winner,rows=len(c),
-                           accuracy=np.mean(pred==truth),macro_precision=pr.mean(),macro_recall=rc.mean(),
-                           macro_f1=f1.mean(),weighted_f1=np.average(f1,weights=n)))
-            for i,k in enumerate(labels):
-                cm.append(dict(partition=part,model=name,reference=k,
-                               **{f"predicted_{q}":matrix[i,q-1] for q in labels}))
-                pc.append(dict(partition=part,model=name,label=k,support=n[i],tp=matrix[i,i],
-                               fp=matrix[:,i].sum()-matrix[i,i],fn=n[i]-matrix[i,i],
-                               precision=pr[i],recall=rc[i],f1=f1[i]))
-            for k in [4,5]:
-                tp = int(((truth>=k)&(pred>=k)).sum())
-                fp = int(((truth<k)&(pred>=k)).sum())
-                fn = int(((truth>=k)&(pred<k)).sum())
-                events.append(dict(partition=part,model=name,at_least=k,tp=tp,fp=fp,fn=fn,
-                                   precision=tp/(tp+fp) if tp+fp else None,recall=tp/(tp+fn) if tp+fn else None))
-            if graphs:
-                ax = axes[j]
-                frac = matrix/np.maximum(n[:,None],1)
-                ax.imshow(frac,cmap="GnBu",vmin=0,vmax=1)
-                ax.set(xticks=range(5),yticks=range(5),xticklabels=labels,yticklabels=labels,title=name)
-                for (a,b),count in np.ndenumerate(matrix):
-                    ax.text(b,a,str(count),ha="center",va="center",color="white" if frac[a,b]>.58 else "#102C3A")
-                for i,(metric,values) in enumerate(zip(["Precision","Recall","F1"],[pr,rc,f1])):
-                    bx[i].bar(np.array(labels)+(j-1)*.24,values,.23,label=name,color=colors[j])
-                    bx[i].set(xticks=labels,ylim=(0,1.06),title=metric,xlabel="Class")
+            fig, axes = plt.subplots(nrows,len(methods),figsize=(3.8*len(methods),3.5*nrows+.55),
+                                     squeeze=False,layout="constrained")
+            bars, bx = plt.subplots(nrows,3,figsize=(13,3*nrows+.8),squeeze=False,layout="constrained")
+            fig.suptitle(prefix+"  |  Reference rows and predicted columns  ·  "+uid[:8])
+        f1s = {name:[] for name in methods}
+        for row, (h, block) in enumerate(c.groupby(hcol)):
+            truth = block.target_air_quality_class.to_numpy()
+            for j,name in enumerate(methods):
+                pred = block[name].to_numpy()
+                labels = [1,2,3,4,5]
+                if not set(truth).union(pred).issubset(labels):
+                    raise ValueError("Invalid class")
+                matrix = confusion_matrix(truth,pred,labels=labels)
+                pr,rc,f1,n = precision_recall_fscore_support(truth,pred,labels=labels,zero_division=0)
+                f1s[name].append(f1.mean())
+                cc.append(dict(partition=part,horizon=h,model=name,selected=name==cls.winner,rows=len(block),
+                               accuracy=np.mean(pred==truth),macro_precision=pr.mean(),macro_recall=rc.mean(),
+                               macro_f1=f1.mean(),weighted_f1=np.average(f1,weights=n)))
+                for i,k in enumerate(labels):
+                    cm.append(dict(partition=part,horizon=h,model=name,reference=k,
+                                   **{f"predicted_{q}":matrix[i,q-1] for q in labels}))
+                    pc.append(dict(partition=part,horizon=h,model=name,label=k,support=n[i],tp=matrix[i,i],
+                                   fp=matrix[:,i].sum()-matrix[i,i],fn=n[i]-matrix[i,i],
+                                   precision=pr[i],recall=rc[i],f1=f1[i]))
+                for k in [4,5]:
+                    tp = int(((truth>=k)&(pred>=k)).sum())
+                    fp = int(((truth<k)&(pred>=k)).sum())
+                    fn = int(((truth>=k)&(pred<k)).sum())
+                    events.append(dict(partition=part,horizon=h,model=name,at_least=k,tp=tp,fp=fp,fn=fn,
+                                       precision=tp/(tp+fp) if tp+fp else None,recall=tp/(tp+fn) if tp+fn else None))
+                if graphs:
+                    ax = axes[row, j]
+                    frac = matrix/np.maximum(n[:,None],1)
+                    ax.imshow(frac,cmap="GnBu",vmin=0,vmax=1)
+                    ax.set(xticks=range(5),yticks=range(5),xticklabels=labels,yticklabels=labels,title=f"D+{h}  ·  {name}")
+                    for (a,b),count in np.ndenumerate(matrix):
+                        ax.text(b,a,str(count),ha="center",va="center",color="white" if frac[a,b]>.58 else "#102C3A")
+                    for i,(metric,values) in enumerate(zip(["Precision","Recall","F1"],[pr,rc,f1])):
+                        bx[row,i].bar(np.array(labels)+(j-(len(methods)-1)/2)*.20,values,.19,label=name,color=colors[j])
+                        bx[row,i].set(xticks=labels,ylim=(0,1.06),title=f"D+{h}  ·  {metric}",xlabel="Class")
         if part=="validation":
-            verify_pick(cls,f1s,True)
+            verify_pick(cls,{m:np.mean(scores) for m,scores in f1s.items()},True)
         if graphs:
-            bx[0].legend(fontsize=8,loc="lower left")
+            handles, names = bx[0,0].get_legend_handles_labels()
+            bars.legend(handles,names,ncol=len(methods),loc="outside upper center",title=prefix+"  ·  "+uid[:8])
             save(fig,part,"confusion")
             save(bars,part,"class_scores")
             sub = pd.DataFrame(rr).query("partition == @part")
@@ -188,7 +212,10 @@ def build_evidence(files, graphs=True):
             return "คำนวณไม่ได้เนื่องจากไม่มีตัวอย่างหรือ MAE ของวิธีอ้างอิงเป็นศูนย์"
         return ("ลดลง" if value>=0 else "เพิ่มขึ้น")+f" {abs(value):.2%}"
     hist=summary[(summary["partition"]=="historical_test") & (summary.model==selected)].iloc[0]
-    hist_cls=pd.DataFrame(cc).query("partition == 'historical_test'").sort_values("macro_f1",ascending=False)
+    means = pd.DataFrame(cc).groupby(["partition", "model"],as_index=False).agg(
+        macro_f1=("macro_f1","mean"),accuracy=("accuracy","mean"),horizons=("horizon","count"))
+    csv("classification_equal_horizon", means)
+    hist_cls=means.query("partition == 'historical_test'").sort_values("macro_f1",ascending=False)
     hist_order=" · ".join(f"{escape(r.model)} {r.macro_f1:.4f}" for r in hist_cls.itertuples())
     title=escape(uid)
     report=f"""<!doctype html><html lang="th"><meta charset="utf-8"><title>Esanairligence · {title}</title>
@@ -199,7 +226,7 @@ def build_evidence(files, graphs=True):
     @media print{{@page{{size:A4 landscape}} table{{font-size:10px}} section{{overflow:visible}}}}</style>
     <h1>Esanairligence · ผลประเมินแบบจำลอง PM2.5</h1>Run ID {title}
     <p>คัดเลือก XGBoost {int((reg.winner==reg_names[1]).sum())} จังหวัด และ {escape(reg_names[0])}
-    {int((reg.winner==reg_names[0]).sum())} จังหวัด ตัวจำแนก D+1 ที่ได้คะแนนสูงสุดระหว่างสองโมเดลคือ {escape(cls.winner)}</p>
+    {int((reg.winner==reg_names[0]).sum())} จังหวัด ตัวจำแนก {scope_label} ที่ได้คะแนนสูงสุดระหว่างสองโมเดลคือ {escape(cls.winner)}</p>
     <p>จัดอันดับด้วย Validation เท่านั้น กรณีคะแนนเท่ากันคงโมเดลเดิม ผล Historical Test เคยผ่านการตรวจดูแล้ว
     ใช้บรรยายผลย้อนหลังและตรวจเกณฑ์ที่กำหนดไว้ล่วงหน้า ข้อมูลอ้างอิงจาก Open-Meteo/CAMS
     ยังไม่มีผลตรวจยืนยันอิสระจากสถานีภาคพื้นดิน</p>
@@ -210,12 +237,12 @@ def build_evidence(files, graphs=True):
     แถว Validation selection ใช้รายชื่อที่เลือกไว้ล่วงหน้าทั้งสองช่วง ทั้งสองโมเดลปรับน้ำหนักส่วนแก้ไขด้วย Validation
     คอลัมน์ reduction แสดงสัดส่วนที่ลดลงจาก Persistence คูณ 100 เพื่อแปลงเป็นร้อยละ
     high หมายถึงค่าอ้างอิงมากกว่า 37.5 µg/m³ ค่า bias ติดลบหมายถึงทำนายต่ำไปโดยเฉลี่ย</p>
-    <section>{table(summary)}</section><h2>การจำแนกระดับคุณภาพอากาศ D+1</h2>
+    <section>{table(summary)}</section><h2>การจำแนกระดับคุณภาพอากาศ {scope_label}</h2>
     <p><strong>Macro F1 ช่วงย้อนหลังเรียงจากมากไปน้อย · {hist_order}</strong></p>
-    <p>เลือกจาก Macro F1 รวมทุกจังหวัด เฉลี่ยครบ 5 ระดับ ให้คะแนนศูนย์เมื่อหารด้วยศูนย์
+    <p>เลือกจาก Macro F1 รวมทุกจังหวัดโดยให้น้ำหนักแต่ละระยะเท่ากัน เฉลี่ยครบ 5 ระดับ ให้คะแนนศูนย์เมื่อหารด้วยศูนย์
     ดูจำนวนจริงและจำนวนที่จำแนกผิดใน per_class.csv และ confusion_counts.csv
     ส่วน threshold_detection.csv รวมทุกระดับตั้งแต่เกณฑ์ที่ระบุขึ้นไป</p>
-    <section>{table(cc)}</section><h2>ความผิดพลาดในระดับ 4 และ 5</h2>
+    <section>{table(means)}</section><h3>ผลแยกตามระยะพยากรณ์</h3><section>{table(cc)}</section><h2>ความผิดพลาดในระดับ 4 และ 5</h2>
     <p>นับแยกระดับ TP คือทายถูก FP คือทายเกินเข้ามา และ FN คือพลาดไปเป็นระดับอื่น</p>
     <section>{table([q for q in pc if q['label']>=4])}</section>
     <h2>หลักฐานการตัดสินใจจาก Validation</h2>

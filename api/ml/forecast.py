@@ -1261,20 +1261,20 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
             fallback_used = True
             fallback_reason = "no_eligible_active_classifier"
             if (
-                forecast_horizon == 1
-                and classifier_row
+                classifier_row
+                and unified.classifier_supports(classifier_row, classifier_tree, forecast_horizon)
                 and classifier_row.get("eligibility_status") is True
                 and serving_policy != "regression_threshold"
             ):
                 try:
                     if requires_tree_classifier and classifier_tree is None:
                         raise ValueError("missing classifier")
-                    if _is_unified(classifier_row) and province_id not in province_metadata:
+                    if (_is_unified(classifier_row) or classifier_params.get("classification_contract")) and province_id not in province_metadata:
                         raise ValueError("missing province coordinates")
                     classifier_features = build_feature_vector(
                         last_row,
                         classifier_origin,
-                        feature_date,
+                        target_date - timedelta(days=forecast_horizon),
                         classifier_feature_cols,
                         province_id=province_id,
                         province_metadata=province_metadata,
@@ -1312,6 +1312,10 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                         if requires_tree_classifier and classifier_tree is None
                         else "invalid_classifier_artifact"
                     )
+            elif (classifier_row and serving_policy != "regression_threshold"
+                  and isinstance(classifier_row.get("model_params"), dict)
+                  and classifier_row["model_params"].get("classification_contract")):
+                fallback_reason = "invalid_classifier_artifact"
             elif forecast_horizon > 1:
                 fallback_reason = "experimental_horizon_regression_threshold"
             displayed_class = (

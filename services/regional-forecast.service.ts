@@ -1,13 +1,18 @@
 import "server-only";
 
 import { ISAN_PROVINCES, type IsanZone } from "@/lib/isan";
-import { pm25ToAqi, bandForPm25 } from "@/lib/aqi";
+import { pm25ToAqi } from "@/lib/aqi";
 import { pm25ClassForValue, pm25ClassDefinition } from "@/lib/pm25-classification";
 import { getServiceSupabase, isSupabaseConfigured } from "./_db";
 import { buildForecast } from "./forecast.service";
 import { getDailyHistory } from "./daily-summary.service";
 import { getLatestAirByProvince } from "./air-quality.service";
 import type { ForecastPoint } from "./types";
+
+function classificationSource(days: RegionalForecastEntry["daily"]): string | null {
+  const sources = new Set(days.map((day) => day.classificationSource).filter(Boolean));
+  return sources.size > 1 ? "mixed" : [...sources][0] ?? null;
+}
 
 /** Summary of one province's daily forecast for the regional view. */
 export type RegionalForecastEntry = {
@@ -25,6 +30,7 @@ export type RegionalForecastEntry = {
     aqi: number;
     labelTh: string;
     color: string;
+    classificationSource?: string | null;
     horizonDays: number;
     isExperimental: boolean;
     horizonReliability: string | null;
@@ -154,13 +160,13 @@ async function readStoredRegionalForecast(
       const aqi = pm25ToAqi(pm25);
       const classId = (r.displayed_class ?? r.regression_derived_class ?? pm25ClassForValue(pm25));
       const definition = pm25ClassDefinition(classId as 1 | 2 | 3 | 4 | 5);
-      const band = bandForPm25(pm25);
       return {
         date: r.target_date,
         pm25: +pm25.toFixed(1),
         aqi,
         labelTh: r.class_label_th ?? definition.labelTh,
-        color: band.color,
+        color: definition.color,
+        classificationSource: r.classification_source ?? null,
         horizonDays: r.forecast_horizon_days ?? 1,
         isExperimental: r.is_experimental,
         horizonReliability: r.horizon_reliability,
@@ -184,7 +190,7 @@ async function readStoredRegionalForecast(
       usesRegressionFallback: provinceRows.some(
         (row) => row.fallback_reason === "mean_regression_fallback" || row.model_name === "recent-mean-v1",
       ),
-      classificationSource: provinceRows[0]?.classification_source ?? null,
+      classificationSource: classificationSource(daily),
       generatedAt: forecastAt,
     };
   });
@@ -204,7 +210,6 @@ function toEntry(
   generatedAt: string,
 ): RegionalForecastEntry {
   const daily = dailyPoints.map((p) => {
-    const band = bandForPm25(p.pm25);
     const classId = p.airQualityClass ?? pm25ClassForValue(p.pm25);
     const definition = pm25ClassDefinition(classId as 1 | 2 | 3 | 4 | 5);
     return {
@@ -212,7 +217,8 @@ function toEntry(
       pm25: p.pm25,
       aqi: pm25ToAqi(p.pm25),
       labelTh: p.labelTh ?? definition.labelTh,
-      color: band.color,
+      color: definition.color,
+      classificationSource: p.classificationSource ?? "regression_threshold",
       horizonDays: p.horizonDays ?? 1,
       isExperimental: p.experimental ?? (p.horizonDays ?? 1) > 1,
       horizonReliability: p.horizonReliability ?? "typescript_fallback",
@@ -234,7 +240,7 @@ function toEntry(
     trend,
     model,
     usesRegressionFallback: true,
-    classificationSource: dailyPoints[0]?.classificationSource ?? "regression_threshold",
+    classificationSource: classificationSource(daily),
     generatedAt,
   };
 }
@@ -321,6 +327,6 @@ function buildSummary(
     fallbackProvinces: entries
       .filter((entry) => entry.usesRegressionFallback)
       .map((entry) => entry.nameTh),
-    classificationSource: classifications[0] ?? null,
+    classificationSource: new Set(classifications).size > 1 ? "mixed" : classifications[0] ?? null,
   };
 }

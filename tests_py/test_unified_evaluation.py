@@ -60,3 +60,47 @@ def test_rejects_tampered_selection():
     files[name]=json.dumps(doc).encode()
     with pytest.raises(ValueError,match="Decision"):
         build_evidence(files,graphs=False)
+
+
+def seven_day_fixture():
+    files = fixture()
+    config = json.loads(files["configuration.json"])
+    config["classification_horizons"] = list(range(1,8))
+    files["configuration.json"] = json.dumps(config).encode()
+    for part in ("validation","historical_test"):
+        r = pd.read_csv(io.BytesIO(gzip.decompress(files[f"{part}_regression_pairs.csv.gz"])))
+        c = r[["province_id","date","target_date","forecast_horizon_days"]].copy()
+        c["target_air_quality_class"], c["Persistence"] = 4,3
+        good = c.forecast_horizon_days.gt(1) == (part == "validation")
+        c["RF-B"], c["Logistic Regression"] = 5-good.astype(int),4+good.astype(int)
+        files[f"{part}_classification_pairs.csv.gz"] = gzip.compress(c.to_csv(index=False).encode())
+    meta = json.loads(files["selection_manifest.json"])
+    meta["decisions"][-1].update(original_score=1.2/7,challenger_score=.2/7)
+    files["selection_manifest.json"] = json.dumps(meta).encode()
+    return files
+
+
+def test_replays_all_horizons_when_d1_and_test_favor_challenger():
+    out = build_evidence(seven_day_fixture(),graphs=False)
+    scores = pd.read_csv(io.BytesIO(out["evidence/pooled_classification.csv"]))
+    assert len(scores) == 2*7*4
+    assert set(scores[scores.selected].model) == {"RF-B"}
+    assert set(scores.horizon) == set(range(1,8))
+    assert scores[scores.model=="Regression threshold"].accuracy.eq(1).all()
+    assert len(pd.read_csv(io.BytesIO(out["evidence/confusion_counts.csv"]))) == 2*7*4*5
+
+
+@pytest.mark.parametrize("bad",["horizon","label","duplicate"])
+def test_rejects_broken_classification_evidence(bad):
+    files = seven_day_fixture()
+    key = "historical_test_classification_pairs.csv.gz"
+    c = pd.read_csv(io.BytesIO(gzip.decompress(files[key])))
+    if bad=="horizon":
+        c = c[c.forecast_horizon_days!=7]
+    elif bad=="label":
+        c.loc[0,"target_air_quality_class"] = 1
+    else:
+        c = pd.concat([c,c.iloc[[0]]])
+    files[key] = gzip.compress(c.to_csv(index=False).encode())
+    with pytest.raises(ValueError):
+        build_evidence(files,graphs=False)
