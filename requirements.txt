@@ -4,7 +4,7 @@
 # Deliberately LIGHTWEIGHT — this is the inference runtime. Heavy training
 # libraries (scikit-learn / lightgbm) stay offline. Production downloads the
 # checksum-verified portable tree structure and evaluates the exact LightGBM
-# or Random Forest splits with NumPy; it does not substitute Ridge/Logistic.
+# or Random Forest splits, XGBoost residual trees and scaled Logistic with NumPy.
 #
 # Keep this list small — every extra package inflates the bundle size and
 # the cold-start time.

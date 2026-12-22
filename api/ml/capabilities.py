@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+from training import unified_runtime
 
 
 class handler(BaseHTTPRequestHandler):
@@ -17,6 +21,11 @@ class handler(BaseHTTPRequestHandler):
                 "portable_tree_schema": "portable-tree-ensemble-v1",
                 "chunk_manifest_schema": "portable-tree-chunk-manifest-v1",
                 "supabase_free_plan_chunked_runtime": True,
+                "unified_schema": unified_runtime.SCHEMA,
+                "unified_models": {family: spec[0] for family, spec in unified_runtime.MODELS.items()},
+                "unified_runtime_sha256": hashlib.sha256(
+                    Path(unified_runtime.__file__).read_bytes()
+                ).hexdigest(),
                 "build_sha": os.environ.get("VERCEL_GIT_COMMIT_SHA") or "unversioned",
             },
         )

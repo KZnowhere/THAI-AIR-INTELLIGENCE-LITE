@@ -1,7 +1,7 @@
 """Lightweight PM2.5 inference endpoint.
 
-The v5 path evaluates the exact portable LightGBM/Random Forest tree artifacts
-stored in the private model bucket.  Legacy Ridge/Logistic artifacts remain
+The serving path supports LightGBM, Random Forest, residual XGBoost and
+standardized Logistic Regression from private portable artifacts.  Legacy Ridge/Logistic artifacts remain
 readable as a rollback path.  Missing, corrupt, or schema-mismatched artifacts
 fail closed to the explicit seven-day recent-observation mean baseline.
 """
@@ -31,6 +31,7 @@ from api.ml.portable_trees import (
     evaluate_random_forest_classifier,
 )
 
+from training import unified_runtime as unified
 from training.dual_model_config import (
     FALLBACK_MODEL_NAME,
     FALLBACK_WINDOW_DAYS,
@@ -227,7 +228,7 @@ def _runtime_artifact_cache_key(model_row: dict | None) -> str | None:
     )
     if not uri or not expected_sha:
         return None
-    return f"{uri}#{expected_sha}"
+    return f"{uri}#{expected_sha}#{model_row.get('runtime_artifact_byte_size')}"
 
 
 def _module_cached_runtime_artifact(cache_key: str) -> dict | None:
@@ -243,6 +244,13 @@ def _remember_runtime_artifact(cache_key: str, artifact: dict) -> None:
         while len(_RUNTIME_ARTIFACT_CACHE) >= RUNTIME_ARTIFACT_CACHE_MAX_ENTRIES:
             _RUNTIME_ARTIFACT_CACHE.pop(next(iter(_RUNTIME_ARTIFACT_CACHE)))
         _RUNTIME_ARTIFACT_CACHE[cache_key] = artifact
+
+
+def _is_unified(row):
+    row = row or {}
+    return (row.get("model_name") in (unified.XGB_NAME, unified.LR_NAME)
+            or row.get("serving_model_family") in unified.MODELS
+            or (row.get("model_params") or {}).get("runtime_kind") == unified.SCHEMA)
 
 
 def load_runtime_artifact(
@@ -261,22 +269,28 @@ def load_runtime_artifact(
     cache_key = _runtime_artifact_cache_key(model_row)
     if cache_key is None:
         return None
-    if cache_key in cache:
-        return cache[cache_key]
-    warm_artifact = _module_cached_runtime_artifact(cache_key)
-    if warm_artifact is not None:
-        cache[cache_key] = warm_artifact
-        return warm_artifact
-    bucket, path = _storage_location(str(uri))
-    payload = sb.storage.from_(bucket).download(path)
-    expected_size = model_row.get("runtime_artifact_byte_size")
-    if expected_size is not None and len(payload) != int(expected_size):
-        raise ValueError("runtime artifact byte size mismatch")
-    if hashlib.sha256(payload).hexdigest() != str(expected_sha):
-        raise ValueError("runtime artifact checksum mismatch")
     if model_row.get("runtime_artifact_format") not in (None, "json+gzip"):
         raise ValueError("unsupported runtime artifact format")
-    artifact = decode_artifact(payload)
+    if cache_key in cache:
+        artifact = cache[cache_key]
+        if artifact is None:
+            return None
+    else:
+        artifact = _module_cached_runtime_artifact(cache_key)
+    if artifact is None:
+        bucket, path = _storage_location(str(uri))
+        payload = sb.storage.from_(bucket).download(path)
+        expected_size = model_row.get("runtime_artifact_byte_size")
+        if expected_size is not None and len(payload) != int(expected_size):
+            raise ValueError("runtime artifact byte size mismatch")
+        if hashlib.sha256(payload).hexdigest() != str(expected_sha):
+            raise ValueError("runtime artifact checksum mismatch")
+        artifact = decode_artifact(payload)
+    # A cached pooled model can be referenced by distinct registry rows.
+    if artifact.get("artifact_schema") == unified.SCHEMA:
+        unified.validate_binding(model_row, artifact)
+    elif _is_unified(model_row):
+        raise ValueError("registry schema mismatch")
     if artifact.get("feature_version") != (
         model_row.get("feature_version") or params.get("feature_version")
     ):
@@ -775,6 +789,8 @@ def _predict_model(
     legacy_base_models = legacy_base_models or {}
     fallback = recent_mean_forecast(rolling)
     if runtime_artifact is not None:
+        if runtime_artifact.get("artifact_schema") == unified.SCHEMA:
+            return unified.evaluate_challenger(features, runtime_artifact)
         try:
             return evaluate_lightgbm_regressor(features, runtime_artifact)
         except Exception:
@@ -969,7 +985,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
     )
     needs_province_metadata = any(
         (row.get("model_params") or {}).get("runtime_kind")
-        == TREE_ARTIFACT_SCHEMA
+        in (TREE_ARTIFACT_SCHEMA, unified.SCHEMA)
         for row in [*active_models.values(), *active_classifiers.values()]
     )
     province_metadata = (
@@ -1004,7 +1020,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
             continue
 
         params = model_row.get("model_params") or {} if model_row else {}
-        requires_tree_regression = params.get("runtime_kind") == TREE_ARTIFACT_SCHEMA
+        requires_tree_regression = _is_unified(model_row) or params.get("runtime_kind") == TREE_ARTIFACT_SCHEMA
         try:
             regression_tree = load_runtime_artifact(sb, model_row, runtime_cache)
         except Exception:
@@ -1014,6 +1030,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
             or model_row.get("eligibility_status") is False
             or model_row.get("model_name") == LEGACY_PERSIST_MODEL
             or (requires_tree_regression and regression_tree is None)
+            or (_is_unified(model_row) and province_id not in province_metadata)
         )
         if fallback_regression:
             # Never present a rejected/broken candidate or the retired
@@ -1032,7 +1049,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
         )
         classifier_artifact = classifier_params.get("portable_classifier") or {}
         requires_tree_classifier = (
-            classifier_params.get("runtime_kind") == TREE_ARTIFACT_SCHEMA
+            _is_unified(classifier_row) or classifier_params.get("runtime_kind") == TREE_ARTIFACT_SCHEMA
         )
         try:
             classifier_tree = load_runtime_artifact(
@@ -1063,8 +1080,23 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                 "direct_observed_horizon",
                 "direct_residual_from_persistence",
             }
-            and horizon <= max(params.get("trained_horizons") or [1])
+            and (_is_unified(model_row) or horizon <= max(params.get("trained_horizons") or [1]))
         )
+
+        failed_steps = set()
+        classifier_origin = rolling.copy()
+
+        def predict_step(name, settings, vector, history_values, *, feature_date, **kwargs):
+            # Never attribute a failed or out-of-range prediction to XGBoost.
+            try:
+                return _predict_model(name, settings, vector, history_values,
+                                      feature_date=feature_date, **kwargs)
+            except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+                if not _is_unified(model_row):
+                    raise
+                days = int(vector[feature_cols.index("forecast_horizon_days")])
+                failed_steps.add(feature_date + timedelta(days=days))
+                return recent_mean_forecast(rolling)
 
         # Bridge a one/two-day source delay with D+1 predictions before using
         # the current Bangkok business date as the direct forecast origin.
@@ -1084,7 +1116,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                         (bridge_origin + timedelta(days=1)).isoformat(),
                     )),
                 )
-                bridge_prediction = float(np.clip(_predict_model(
+                bridge_prediction = float(np.clip(predict_step(
                     model_name,
                     params,
                     bridge_features,
@@ -1096,6 +1128,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                     runtime_artifact=regression_tree,
                 ), 1.0, 500.0))
                 rolling.append(bridge_prediction)
+                classifier_origin = rolling.copy()
 
         predictions_to_emit: list[tuple[int, date, date, np.ndarray, float]] = []
         if direct_horizon:
@@ -1115,7 +1148,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                     forecast_horizon_days=forecast_horizon,
                     forecast_covariates=covariate,
                 )
-                prediction = float(np.clip(_predict_model(
+                prediction = float(np.clip(predict_step(
                     model_name,
                     params,
                     features,
@@ -1171,7 +1204,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                     forecast_horizon_days=1,
                     forecast_covariates=covariate,
                 )
-                prediction = float(np.clip(_predict_model(
+                prediction = float(np.clip(predict_step(
                     model_name,
                     params,
                     features,
@@ -1202,6 +1235,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                 prediction = float(np.clip(prediction, 1.0, 500.0))
                 rolling.append(prediction)
                 if target_date <= bangkok_today:
+                    classifier_origin = rolling.copy()
                     continue
                 predictions_to_emit.append((
                     (target_date - bangkok_today).days,
@@ -1212,10 +1246,11 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                 ))
 
         for forecast_horizon, feature_date, target_date, features, prediction in predictions_to_emit:
+            use_fallback = fallback_regression or target_date in failed_steps
             p10, p50, p90, uncertainty_method = prediction_interval(
                 prediction,
                 forecast_horizon,
-                params,
+                {} if use_fallback else params,
                 rolling,
             )
             regression_class = class_for_pm25(prediction)
@@ -1232,9 +1267,13 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                 and serving_policy != "regression_threshold"
             ):
                 try:
+                    if requires_tree_classifier and classifier_tree is None:
+                        raise ValueError("missing classifier")
+                    if _is_unified(classifier_row) and province_id not in province_metadata:
+                        raise ValueError("missing province coordinates")
                     classifier_features = build_feature_vector(
                         last_row,
-                        rolling,
+                        classifier_origin,
                         feature_date,
                         classifier_feature_cols,
                         province_id=province_id,
@@ -1246,7 +1285,9 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                         )),
                     )
                     probabilities = (
-                        evaluate_random_forest_classifier(
+                        unified.evaluate_challenger(classifier_features, classifier_tree)
+                        if _is_unified(classifier_row)
+                        else evaluate_random_forest_classifier(
                             classifier_features,
                             classifier_tree,
                             class_ids=CLASS_IDS,
@@ -1265,7 +1306,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                     classification_source = "active_classifier"
                     fallback_used = False
                     fallback_reason = None
-                except (KeyError, TypeError, ValueError):
+                except (KeyError, TypeError, ValueError, ArithmeticError):
                     fallback_reason = (
                         "missing_tree_classifier_artifact"
                         if requires_tree_classifier and classifier_tree is None
@@ -1293,19 +1334,19 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                 "pm25_p10_forecast": round(p10, 2),
                 "pm25_p50_forecast": round(p50, 2),
                 "pm25_p90_forecast": round(p90, 2),
-                "model_name": model_name,
-                "regression_model_name": model_name,
-                "regression_run_id": regression_run_id,
+                "model_name": FALLBACK_MODEL_NAME if use_fallback else model_name,
+                "regression_model_name": FALLBACK_MODEL_NAME if use_fallback else model_name,
+                "regression_run_id": None if use_fallback else regression_run_id,
                 "regression_derived_class": regression_class,
                 "classifier_predicted_class": classifier_class,
                 "displayed_class": displayed_class,
                 "class_label_th": definition.label_th,
                 "class_label_en": definition.label_en,
                 "classifier_model_name": (
-                    classifier_row.get("model_name") if classifier_row else None
+                    classifier_row.get("model_name") if not fallback_used else None
                 ),
                 "classifier_run_id": (
-                    classifier_row.get("run_id") if classifier_row else None
+                    classifier_row.get("run_id") if not fallback_used else None
                 ),
                 "confidence": (
                     round(float(confidence), 6)
@@ -1317,10 +1358,10 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                     if classifier_class is not None else None
                 ),
                 "classification_source": classification_source,
-                "fallback_used": fallback_used or fallback_regression,
+                "fallback_used": fallback_used or use_fallback,
                 "fallback_reason": (
                     "mean_regression_fallback"
-                    if fallback_regression else fallback_reason
+                    if use_fallback else fallback_reason
                 ),
                 "data_freshness": f"{as_of.isoformat()}T23:59:59+07:00",
                 "feature_version": (
@@ -1334,7 +1375,7 @@ def make_forecasts(sb: Client, horizon: int = 7) -> list[dict]:
                     if forecast_horizon == 1
                     else (
                         "experimental_direct"
-                        if direct_horizon
+                        if direct_horizon and not use_fallback
                         else "experimental_recursive"
                     )
                 ),
@@ -1470,6 +1511,8 @@ class handler(BaseHTTPRequestHandler):
                 LEGACY_RESIDUAL_LIGHTGBM_MODEL,
                 POOLED_LIGHTGBM_MODEL,
                 POOLED_RF_CLASSIFIER,
+                unified.XGB_NAME,
+                unified.LR_NAME,
             ],
             "observed_view": OBSERVED_VIEW,
         })
