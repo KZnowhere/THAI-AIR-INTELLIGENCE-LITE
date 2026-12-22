@@ -154,6 +154,9 @@ def decode_artifact(payload: bytes) -> dict:
     artifact = _decode_json_bytes(payload)
     if artifact.get("artifact_schema") == CHUNK_MANIFEST_SCHEMA:
         artifact = _decode_json_bytes(_resolve_chunk_manifest(artifact))
+    from training import unified_runtime
+    if artifact.get("artifact_schema") == unified_runtime.SCHEMA:
+        return unified_runtime.validate_artifact(artifact)
     if artifact.get("artifact_schema") != ARTIFACT_SCHEMA:
         raise ValueError("unsupported portable tree artifact schema")
     return artifact

@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 
+from training import unified_runtime as unified
 from api.ml.forecast import load_active_task_models, load_runtime_artifact
 from api.ml.portable_trees import evaluate_lightgbm_regressor, evaluate_random_forest_classifier
 from training.db_training_data import prepare_db_training_data
@@ -160,6 +161,12 @@ def _classification_deployment_gate(classification, split) -> dict:
 
 
 
+def _serving_regression(vector, artifact):
+    if artifact.get("artifact_schema") == unified.SCHEMA:
+        return unified.evaluate_challenger(vector, artifact)
+    return evaluate_lightgbm_regressor(vector, artifact)
+
+
 def _regression_baseline(rows: pd.DataFrame) -> tuple[np.ndarray, dict]:
     truth = rows["target_pm25"].to_numpy(dtype=float)
     prediction = rows["pm25_mean"].to_numpy(dtype=float)
@@ -208,7 +215,7 @@ def _evaluate_active_champion(sb, split) -> dict:
             raise RuntimeError(f"active regression runtime unavailable for {province_id}")
         X = rows.loc[:, POOLED_FEATURE_COLUMNS].to_numpy(dtype=float)
         predictions = np.asarray(
-            [evaluate_lightgbm_regressor(vector, artifact) for vector in X],
+            [_serving_regression(vector, artifact) for vector in X],
             dtype=float,
         )
         regression_predictions[mask] = predictions
@@ -274,7 +281,9 @@ def _evaluate_active_champion(sb, split) -> dict:
         raise RuntimeError("active classifier runtime unavailable")
     X_classifier = d1.loc[:, POOLED_FEATURE_COLUMNS].to_numpy(dtype=float)
     probability_rows = [
-        evaluate_random_forest_classifier(vector, classifier_artifact, class_ids=CLASS_IDS)
+        unified.evaluate_challenger(vector, classifier_artifact)
+        if classifier_artifact.get("artifact_schema") == unified.SCHEMA
+        else evaluate_random_forest_classifier(vector, classifier_artifact, class_ids=CLASS_IDS)
         for vector in X_classifier
     ]
     probabilities = np.asarray(
@@ -312,6 +321,8 @@ def _balanced_province_regression_preview(sb, split, regression, province_ids) -
     active_rows = (
         sb.table("model_registry")
         .select("province_id,task_type,feature_version,train_end,eligibility_status,"
+                "run_id,model_name,model_params,serving_model_family,"
+                "runtime_artifact_format,runtime_artifact_byte_size,"
                 "evidence_status,runtime_artifact_uri,runtime_artifact_sha256")
         .eq("is_active", True).eq("task_type", "regression")
         .execute().data or []
@@ -349,7 +360,7 @@ def _balanced_province_regression_preview(sb, split, regression, province_ids) -
                 if artifact is None:
                     raise ValueError("Champion Artifact unavailable")
                 X = local.loc[:, POOLED_FEATURE_COLUMNS].to_numpy(dtype=float)
-                champion_predictions = np.asarray([evaluate_lightgbm_regressor(row,artifact) for row in X], dtype=float)
+                champion_predictions = np.asarray([_serving_regression(row, artifact) for row in X], dtype=float)
                 if not np.all(np.isfinite(champion_predictions)):
                     raise ValueError("Champion predictions are non-finite")
                 champion_mae = float(np.mean(np.abs(truth - champion_predictions)))
