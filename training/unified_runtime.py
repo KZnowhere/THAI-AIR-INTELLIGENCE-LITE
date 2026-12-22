@@ -23,6 +23,48 @@ def require(valid, message):
         raise ValueError("Unified runtime: " + message)
 
 
+CLASSIFICATION_CONTRACT = "pooled-d1-d7-v1"
+CLASSIFICATION_HORIZONS = list(range(1, 8))
+
+
+def _classifier_horizons(data):
+    key = data.get("classification_contract")
+    if key is None:
+        return [1]
+    require(key == CLASSIFICATION_CONTRACT, "unknown classification contract")
+    return CLASSIFICATION_HORIZONS
+
+
+def classifier_supports(row, artifact, horizon):
+    """Never extend a legacy classifier by inferring coverage from its feature names."""
+    params = row.get("model_params") or {}
+    a = artifact or {}
+    if not isinstance(params, dict) or not isinstance(a, dict):
+        return False
+    if "classification_contract" not in params and "classification_contract" not in a:
+        return horizon == 1
+    family = a.get("model_family")
+    return (
+        params.get("classification_contract") == a.get("classification_contract") == CLASSIFICATION_CONTRACT
+        and params.get("trained_horizons") == a.get("trained_horizons") == CLASSIFICATION_HORIZONS
+        and params.get("validated_horizons") == CLASSIFICATION_HORIZONS
+        and horizon in CLASSIFICATION_HORIZONS
+        and params.get("pooled_model") is True and a.get("province_id") == "ALL"
+        and row.get("province_id") in POOLED_PROVINCE_IDS
+        and row.get("eligibility_status") is True and row.get("evidence_status") == "validated"
+        and bool(a.get("run_id")) and row.get("run_id") == a["run_id"]
+        and row.get("task_type") == a.get("task_type") == "classification"
+        and row.get("threshold_version") == a.get("threshold_version") == THRESHOLD_VERSION
+        and row.get("feature_version") == a.get("feature_version") == POOLED_FEATURE_VERSION
+        and params.get("feature_cols") == a.get("feature_cols") == list(POOLED_FEATURE_COLUMNS)
+        and row.get("serving_model_family") == params.get("serving_model_family") == family
+        and ((family == "random_forest" and row.get("model_name") == "rf-b-grid-no-smote-v1"
+              and a.get("artifact_schema") == "portable-tree-ensemble-v1")
+             or (family == "logistic_regression" and row.get("model_name") == LR_NAME
+                 and a.get("artifact_schema") == SCHEMA))
+    )
+
+
 def _array(value, shape):
     values = np.asarray(value)
     require(values.shape == shape and values.dtype.kind in "fiu"
@@ -54,6 +96,8 @@ def validate_artifact(a):
     family = a.get("model_family")
     require(family in MODELS, "unknown family")
     _, task, horizons = MODELS[family]
+    if task == "classification":
+        horizons = _classifier_horizons(a)
     require(a.get("task_type") == task and a.get("trained_horizons") == horizons,
             "task/horizons")
     require(a.get("feature_version") == POOLED_FEATURE_VERSION
@@ -90,6 +134,10 @@ def validate_binding(row, artifact):
     params = row.get("model_params") or {}
     family = artifact["model_family"]
     name, task, horizons = MODELS[family]
+    if task == "classification":
+        horizons = _classifier_horizons(artifact)
+        require(params.get("classification_contract") == artifact.get("classification_contract"),
+                "classification contract mismatch")
     require(row.get("eligibility_status") is True and row.get("evidence_status") == "validated",
             "unapproved registry row")
     pid = row.get("province_id")

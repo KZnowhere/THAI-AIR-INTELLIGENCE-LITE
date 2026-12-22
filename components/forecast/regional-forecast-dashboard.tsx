@@ -30,6 +30,7 @@ import {
   TrendingUp,
   TriangleAlert,
 } from "lucide-react";
+import { PM25_CLASSES } from "@/lib/pm25-classification";
 import { bandForPm25 } from "@/lib/aqi";
 import { ZONE_LABELS, type IsanZone } from "@/lib/isan";
 import type {
@@ -326,17 +327,16 @@ export function RegionalForecastDashboard({ summary }: { summary: RegionalForeca
 
         <div className="flex flex-col gap-3 border-t border-slate-200/80 bg-slate-50/70 px-4 py-4 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/30 dark:text-slate-400 sm:flex-row sm:items-center sm:justify-between sm:px-5">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            {[15, 25, 37.5, 75, 76].map((value, index) => {
-              const band = bandForPm25(value);
+            {PM25_CLASSES.map((band) => {
               return (
-                <span key={`${value}-${index}`} className="inline-flex items-center gap-1.5">
+                <span key={band.id} className="inline-flex items-center gap-1.5">
                   <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: band.color }} />
                   {band.labelTh}
                 </span>
               );
             })}
           </div>
-          <span>จัดระดับจากค่าพยากรณ์ PM2.5 ตามเกณฑ์ 5 ระดับ</span>
+          <span>สีแสดงระดับคุณภาพอากาศรายวัน · AQI คำนวณจากค่าฝุ่นที่พยากรณ์</span>
         </div>
       </section>
     </div>
@@ -638,12 +638,18 @@ function ForecastRow({ entry, days }: { entry: RegionalForecastEntry; days: Regi
       {days.map((day) => {
         const point = entry.daily.find((item) => item.horizonDays === day.horizonDays);
         if (!point) return <td key={day.horizonDays} className="px-2 py-3 text-center text-slate-300">—</td>;
-        const band = bandForPm25(point.pm25);
+        const source = point.classificationSource === "active_classifier"
+          ? "จำแนกโดยโมเดล"
+          : point.classificationSource === "regression_threshold" ? "เทียบเกณฑ์ PM2.5" : "ไม่ระบุวิธี";
         return (
           <td key={day.horizonDays} className="px-2 py-3 text-center">
-            <div className="mx-auto flex min-w-14 max-w-16 flex-col items-center rounded-xl border px-2 py-1.5" style={{ color: band.color, borderColor: `${band.color}35`, backgroundColor: `${band.color}12` }} title={`${point.date}: PM2.5 ${point.pm25.toFixed(1)} µg/m³ · AQI ${point.aqi} · ${point.labelTh}`}>
+            <div className="mx-auto flex min-w-14 max-w-16 flex-col items-center rounded-xl border px-2 py-1.5" style={{ color: point.color, borderColor: `${point.color}35`, backgroundColor: `${point.color}12` }} title={`${point.date}: PM2.5 ${point.pm25.toFixed(1)} µg/m³ · AQI ${point.aqi} · ${point.labelTh} · ${source}`}>
               <span className="font-black tabular-nums">{point.pm25.toFixed(1)}</span>
-              <span className="text-[8px] font-bold opacity-70">AQI {point.aqi}</span>
+              <span className="text-[9px] font-bold">AQI {point.aqi}</span>
+              <span className="mt-0.5 text-[10px] font-medium">
+                {point.classificationSource === "active_classifier" ? "โมเดล" :
+                  point.classificationSource === "regression_threshold" ? "เกณฑ์" : "—"}
+              </span>
             </div>
           </td>
         );
