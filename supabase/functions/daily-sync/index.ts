@@ -1,6 +1,9 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+
+import { forecastCovariateRows } from "./covariates.ts";
 
 const FETCH_TIMEOUT_MS = 20_000;
+const MAX_SOURCE_LAG_MS = 60 * 60 * 1_000;
 const FAILURE_FINGERPRINT = "scheduled-job-failure";
 const US_AQI_BREAKPOINTS = [
   [0, 12, 0, 50],
@@ -34,141 +37,11 @@ function haversine(la1: number, lo1: number, la2: number, lo2: number): number {
   const toRad = (degrees: number) => (degrees * Math.PI) / 180;
   const dLat = toRad(la2 - la1);
   const dLon = toRad(lo2 - lo1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
+  const a = Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(la1)) *
       Math.cos(toRad(la2)) *
       Math.sin(dLon / 2) ** 2;
   return 2 * radiusKm * Math.asin(Math.sqrt(a));
-}
-
-const BANGKOK_DATE = new Intl.DateTimeFormat("en-CA", {
-  timeZone: "Asia/Bangkok",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-});
-
-function bangkokDate(value: Date): string {
-  const parts = Object.fromEntries(
-    BANGKOK_DATE.formatToParts(value)
-      .filter((part) => part.type !== "literal")
-      .map((part) => [part.type, part.value]),
-  );
-  return `${parts.year}-${parts.month}-${parts.day}`;
-}
-
-function addDays(value: string, days: number): string {
-  const date = new Date(`${value}T00:00:00+07:00`);
-  date.setUTCDate(date.getUTCDate() + days);
-  return bangkokDate(date);
-}
-
-function finiteValues(values: unknown[]): number[] {
-  return values
-    .map((value) => Number(value))
-    .filter((value) => Number.isFinite(value));
-}
-
-function mean(values: unknown[]): number | null {
-  const numbers = finiteValues(values);
-  return numbers.length
-    ? numbers.reduce((total, value) => total + value, 0) / numbers.length
-    : null;
-}
-
-function sum(values: unknown[]): number | null {
-  const numbers = finiteValues(values);
-  return numbers.length
-    ? numbers.reduce((total, value) => total + value, 0)
-    : null;
-}
-
-function forecastCovariateRows(
-  provinceId: string,
-  forecastOrigin: string,
-  weatherJson: { hourly?: Record<string, unknown[]> },
-  airJson: { hourly?: Record<string, unknown[]> },
-): Record<string, unknown>[] {
-  const originDate = bangkokDate(new Date(forecastOrigin));
-  const weather = weatherJson?.hourly ?? {};
-  const air = airJson?.hourly ?? {};
-  const weatherByDate = new Map<string, number[]>();
-  const airByDate = new Map<string, number[]>();
-  (weather.time ?? []).forEach((rawTime: unknown, index: number) => {
-    const time = String(rawTime);
-    const date = String(time).slice(0, 10);
-    const indexes = weatherByDate.get(date) ?? [];
-    indexes.push(index);
-    weatherByDate.set(date, indexes);
-  });
-  (air.time ?? []).forEach((rawTime: unknown, index: number) => {
-    const time = String(rawTime);
-    const date = String(time).slice(0, 10);
-    const indexes = airByDate.get(date) ?? [];
-    indexes.push(index);
-    airByDate.set(date, indexes);
-  });
-
-  const rows: Record<string, unknown>[] = [];
-  for (let horizon = 1; horizon <= 7; horizon += 1) {
-    const targetDate = addDays(originDate, horizon);
-    const weatherIndexes = weatherByDate.get(targetDate) ?? [];
-    const airIndexes = airByDate.get(targetDate) ?? [];
-    const weatherValues = (name: string) =>
-      weatherIndexes.map((index) => weather[name]?.[index]);
-    const airValues = (name: string) =>
-      airIndexes.map((index) => air[name]?.[index]);
-    const windSpeeds = weatherValues("wind_speed_10m");
-    const windDirections = weatherValues("wind_direction_10m");
-    const windU: number[] = [];
-    const windV: number[] = [];
-    for (let index = 0; index < weatherIndexes.length; index += 1) {
-      const speed = Number(windSpeeds[index]);
-      const direction = Number(windDirections[index]);
-      if (!Number.isFinite(speed) || !Number.isFinite(direction)) continue;
-      const radians = (direction * Math.PI) / 180;
-      windU.push(-speed * Math.sin(radians));
-      windV.push(-speed * Math.cos(radians));
-    }
-    const row = {
-      province_id: provinceId,
-      forecast_origin: forecastOrigin,
-      origin_date: originDate,
-      target_date: targetDate,
-      forecast_horizon_days: horizon,
-      forecast_temp_mean: mean(weatherValues("temperature_2m")),
-      forecast_humidity_mean: mean(weatherValues("relative_humidity_2m")),
-      forecast_wind_speed_mean: mean(windSpeeds),
-      forecast_wind_u_mean: mean(windU),
-      forecast_wind_v_mean: mean(windV),
-      forecast_precip_total: sum(weatherValues("precipitation")),
-      forecast_pblh_mean: mean(weatherValues("boundary_layer_height")),
-      cams_pm25_mean: mean(airValues("pm2_5")),
-      cams_aod_mean: mean(airValues("aerosol_optical_depth")),
-      cams_dust_mean: mean(airValues("dust")),
-      weather_hours: weatherIndexes.length,
-      air_quality_hours: airIndexes.length,
-      source: "open-meteo-best-match+cams-global",
-      missingness: {
-        weather: weatherIndexes.length < 18,
-        pblh: finiteValues(weatherValues("boundary_layer_height")).length < 18,
-        cams: airIndexes.length < 18,
-        aod: finiteValues(airValues("aerosol_optical_depth")).length < 18,
-      },
-      provenance: {
-        weather_endpoint: "api.open-meteo.com/v1/forecast",
-        air_quality_endpoint: "air-quality-api.open-meteo.com/v1/air-quality",
-        weather_model: "best_match",
-        air_quality_model: "cams_global",
-        timezone: "Asia/Bangkok",
-        aggregation: "daily_from_hourly_forecast_v1",
-      },
-      updated_at: new Date().toISOString(),
-    };
-    rows.push(row);
-  }
-  return rows;
 }
 
 async function fetchWithRetry(
@@ -187,7 +60,7 @@ async function fetchWithRetry(
       lastError = error;
       if (attempt < attempts) {
         await new Promise((resolve) =>
-          setTimeout(resolve, Math.min(500 * 2 ** (attempt - 1), 2_000)),
+          setTimeout(resolve, Math.min(500 * 2 ** (attempt - 1), 2_000))
         );
       }
     } finally {
@@ -198,12 +71,13 @@ async function fetchWithRetry(
 }
 
 async function setSyncState(
-  sb: ReturnType<typeof createClient>,
+  sb: SupabaseClient,
   job: string,
   status: string,
   records: number,
   durationMs: number,
   error: string | null,
+  cursorAt: string | null,
 ): Promise<void> {
   const patch: Record<string, unknown> = {
     status,
@@ -211,14 +85,19 @@ async function setSyncState(
     records_processed: records,
     duration_ms: durationMs,
     error_msg: error,
+    cursor_at: cursorAt,
     updated_at: new Date().toISOString(),
   };
   if (status === "success") patch.last_success_at = new Date().toISOString();
-  await sb.from("sync_state").update(patch).eq("job_name", job);
+  const { error: writeError } = await sb.from("sync_state").update(patch).eq(
+    "job_name",
+    job,
+  );
+  if (writeError) throw new Error("Unable to update sync state for " + job);
 }
 
 async function updatePipelineAlert(
-  sb: ReturnType<typeof createClient>,
+  sb: SupabaseClient,
   errors: string[],
   details: Record<string, unknown>,
 ): Promise<void> {
@@ -238,9 +117,46 @@ async function updatePipelineAlert(
   }
 }
 
-Deno.serve(async () => {
+function openMeteoUtcIso(value: string): string {
+  const hasTimeZone = /(?:Z|[+-]\d{2}:\d{2})$/.test(value);
+  return new Date(hasTimeZone ? value : `${value}Z`).toISOString();
+}
+
+function maxIso(left: string | null, right: string | null): string | null {
+  if (!left) return right;
+  if (!right) return left;
+  return new Date(left).getTime() >= new Date(right).getTime() ? left : right;
+}
+
+function sourceStatus(
+  errors: string[],
+  prefix: string,
+  cursorAt: string | null,
+  currentHourMs: number,
+): { status: string; error: string | null } {
+  const sourceErrors = errors.filter((error) => error.startsWith(prefix));
+  if (sourceErrors.length) {
+    return { status: "partial", error: sourceErrors.slice(0, 3).join(" | ") };
+  }
+  if (
+    !cursorAt ||
+    currentHourMs - new Date(cursorAt).getTime() > MAX_SOURCE_LAG_MS
+  ) {
+    return {
+      status: "stale",
+      error: `${
+        prefix.replace(/\s+$/, "")
+      } cursor is more than one hour behind`,
+    };
+  }
+  return { status: "success", error: null };
+}
+
+export async function handle(request: Request): Promise<Response> {
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
+  const currentHourMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  const currentHourIso = new Date(currentHourMs).toISOString();
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!supabaseUrl || !serviceKey) {
@@ -248,6 +164,10 @@ Deno.serve(async () => {
       { ok: false, error: "Supabase service role is not configured" },
       { status: 500 },
     );
+  }
+  // JWT validation alone also accepts user tokens. Only the scheduled server may write.
+  if (request.headers.get("authorization") !== "Bearer " + serviceKey) {
+    return Response.json({ ok: false, error: "Forbidden" }, { status: 403 });
   }
   const supabase = createClient(supabaseUrl, serviceKey, {
     auth: { persistSession: false },
@@ -260,19 +180,54 @@ Deno.serve(async () => {
     if (provinceError) throw provinceError;
     if (!provinces?.length) throw new Error("no provinces");
 
+    const [
+      { data: airCursorRow, error: airError },
+      { data: weatherCursorRow, error: weatherError },
+    ] = await Promise.all([
+      supabase
+        .from("air_quality_hourly")
+        .select("observed_at")
+        .eq("source", "open-meteo")
+        .lte("observed_at", currentHourIso)
+        .order("observed_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      supabase
+        .from("weather_hourly")
+        .select("observed_at")
+        .eq("source", "open-meteo")
+        .lte("observed_at", currentHourIso)
+        .order("observed_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+    if (airError || weatherError) {
+      throw new Error("Unable to read source cursors");
+    }
+    const airCursorBefore = airCursorRow?.observed_at ?? null;
+    const weatherCursorBefore = weatherCursorRow?.observed_at ?? null;
+    const airCursorBeforeMs = airCursorBefore
+      ? new Date(airCursorBefore).getTime()
+      : Number.NEGATIVE_INFINITY;
+    const weatherCursorBeforeMs = weatherCursorBefore
+      ? new Date(weatherCursorBefore).getTime()
+      : Number.NEGATIVE_INFINITY;
+
+    // Opt in only after storage migration and vintage validation, never from request input.
+    const syncCovariates = Deno.env.get("SYNC_FORECAST_COVARIATES") === "true";
+    let forecastCovariateCount = 0;
     let airRows = 0;
     let weatherRows = 0;
-    let forecastCovariateCount = 0;
+    let airCursorAfter = airCursorBefore;
+    let weatherCursorAfter = weatherCursorBefore;
     const errors: string[] = [];
     const airStartedMs = Date.now();
-    const forecastOrigin = new Date().toISOString();
 
     for (const province of provinces) {
       try {
-        const airUrl =
-          "https://air-quality-api.open-meteo.com/v1/air-quality" +
+        const airUrl = "https://air-quality-api.open-meteo.com/v1/air-quality" +
           `?latitude=${province.lat}&longitude=${province.lon}` +
-          "&hourly=pm2_5,pm10&past_days=2&forecast_days=0&timezone=UTC";
+          "&hourly=pm2_5,pm10&past_days=2&forecast_days=1&timezone=UTC";
         const airResponse = await fetchWithRetry(airUrl);
         const airJson = await airResponse.json();
         const airTimes = airJson?.hourly?.time ?? [];
@@ -281,11 +236,13 @@ Deno.serve(async () => {
         const airBatch = airTimes
           .map((observedAt: string, index: number) => {
             const value = pm25[index];
-            if (value == null) return null;
+            if (!Number.isFinite(value) || value < 0) return null;
+            const observedAtIso = openMeteoUtcIso(observedAt);
+            if (new Date(observedAtIso).getTime() > currentHourMs) return null;
             const aqi = pm25ToAqi(value);
             return {
               province_id: province.province_id,
-              observed_at: new Date(`${observedAt}Z`).toISOString(),
+              observed_at: observedAtIso,
               pm25: value,
               pm10: pm10[index] ?? null,
               aqi,
@@ -295,35 +252,48 @@ Deno.serve(async () => {
             };
           })
           .filter(Boolean);
+        if (!airBatch.length) {
+          errors.push(`air ${province.province_id}: no valid observations`);
+        }
         if (airBatch.length) {
           const { error } = await supabase
             .from("air_quality_hourly")
             .upsert(airBatch, {
               onConflict: "province_id,observed_at,source",
             });
-          if (error) errors.push(`air ${province.province_id}: ${error.message}`);
-          else airRows += airBatch.length;
+          if (error) {
+            errors.push(`air ${province.province_id}: ${error.message}`);
+          } else {
+            airRows += airBatch.filter(
+              (row: { observed_at: string } | null) =>
+                new Date(row!.observed_at).getTime() > airCursorBeforeMs,
+            ).length;
+            for (const row of airBatch) {
+              airCursorAfter = maxIso(airCursorAfter, row!.observed_at);
+            }
+          }
         }
       } catch (error) {
         errors.push(`air ${province.province_id}: ${String(error)}`);
       }
       try {
-        const weatherUrl =
-          "https://api.open-meteo.com/v1/forecast" +
+        const weatherUrl = "https://api.open-meteo.com/v1/forecast" +
           `?latitude=${province.lat}&longitude=${province.lon}` +
           "&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m," +
           "wind_direction_10m,surface_pressure,precipitation,cloud_cover," +
-          "visibility&past_days=2&forecast_days=0&timezone=UTC";
+          "visibility&past_days=2&forecast_days=1&timezone=UTC";
         const weatherResponse = await fetchWithRetry(weatherUrl);
         const weatherJson = await weatherResponse.json();
         const hourly = weatherJson?.hourly ?? {};
         const weatherBatch = (hourly.time ?? [])
           .map((observedAt: string, index: number) => {
             const temperature = hourly.temperature_2m?.[index];
-            if (temperature == null) return null;
+            if (!Number.isFinite(temperature)) return null;
+            const observedAtIso = openMeteoUtcIso(observedAt);
+            if (new Date(observedAtIso).getTime() > currentHourMs) return null;
             return {
               province_id: province.province_id,
-              observed_at: new Date(`${observedAt}Z`).toISOString(),
+              observed_at: observedAtIso,
               temperature,
               humidity: hourly.relative_humidity_2m?.[index] ?? null,
               wind_speed: hourly.wind_speed_10m?.[index] ?? null,
@@ -336,76 +306,111 @@ Deno.serve(async () => {
             };
           })
           .filter(Boolean);
+        if (!weatherBatch.length) {
+          errors.push(`wx ${province.province_id}: no valid observations`);
+        }
         if (weatherBatch.length) {
           const { error } = await supabase
             .from("weather_hourly")
             .upsert(weatherBatch, {
               onConflict: "province_id,observed_at,source",
             });
-          if (error) errors.push(`wx ${province.province_id}: ${error.message}`);
-          else weatherRows += weatherBatch.length;
+          if (error) {
+            errors.push(`wx ${province.province_id}: ${error.message}`);
+          } else {
+            weatherRows += weatherBatch.filter(
+              (row: { observed_at: string } | null) =>
+                new Date(row!.observed_at).getTime() > weatherCursorBeforeMs,
+            ).length;
+            for (const row of weatherBatch) {
+              weatherCursorAfter = maxIso(weatherCursorAfter, row!.observed_at);
+            }
+          }
         }
       } catch (error) {
         errors.push(`wx ${province.province_id}: ${String(error)}`);
       }
-      try {
-        const weatherForecastUrl =
-          "https://api.open-meteo.com/v1/forecast" +
-          `?latitude=${province.lat}&longitude=${province.lon}` +
-          "&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m," +
-          "wind_direction_10m,precipitation,boundary_layer_height" +
-          "&wind_speed_unit=ms&forecast_days=8&timezone=Asia%2FBangkok";
-        const airForecastUrl =
-          "https://air-quality-api.open-meteo.com/v1/air-quality" +
-          `?latitude=${province.lat}&longitude=${province.lon}` +
-          "&hourly=pm2_5,aerosol_optical_depth,dust" +
-          "&domains=cams_global&forecast_days=7&timezone=Asia%2FBangkok";
-        const [weatherForecastResponse, airForecastResponse] = await Promise.all([
-          fetchWithRetry(weatherForecastUrl),
-          fetchWithRetry(airForecastUrl),
-        ]);
-        const [weatherForecastJson, airForecastJson] = await Promise.all([
-          weatherForecastResponse.json(),
-          airForecastResponse.json(),
-        ]);
-        const covariates = forecastCovariateRows(
-          province.province_id,
-          forecastOrigin,
-          weatherForecastJson,
-          airForecastJson,
-        );
-        const { error } = await supabase
-          .from("forecast_covariates_daily")
-          .upsert(covariates, {
-            onConflict: "province_id,origin_date,target_date,source",
-          });
-        if (error) {
-          errors.push(`covariates ${province.province_id}: ${error.message}`);
-        } else {
-          forecastCovariateCount += covariates.length;
+      if (syncCovariates) {
+        try {
+          const weatherForecastUrl = "https://api.open-meteo.com/v1/forecast" +
+            `?latitude=${province.lat}&longitude=${province.lon}` +
+            "&hourly=temperature_2m,relative_humidity_2m,wind_speed_10m," +
+            "wind_direction_10m,precipitation,boundary_layer_height" +
+            "&wind_speed_unit=ms&forecast_days=8&timezone=Asia%2FBangkok";
+          const airForecastUrl =
+            "https://air-quality-api.open-meteo.com/v1/air-quality" +
+            `?latitude=${province.lat}&longitude=${province.lon}` +
+            "&hourly=pm2_5,aerosol_optical_depth,dust" +
+            "&domains=cams_global&forecast_days=7&timezone=Asia%2FBangkok";
+          const [weatherForecastResponse, airForecastResponse] = await Promise
+            .all([
+              fetchWithRetry(weatherForecastUrl),
+              fetchWithRetry(airForecastUrl),
+            ]);
+          const [weatherForecastJson, airForecastJson] = await Promise.all([
+            weatherForecastResponse.json(),
+            airForecastResponse.json(),
+          ]);
+          const covariates = forecastCovariateRows(
+            province.province_id,
+            startedAt,
+            weatherForecastJson,
+            airForecastJson,
+          );
+          if (!covariates.length) throw new Error("no usable forecast hours");
+          const { error } = await supabase
+            .from("forecast_covariates_daily")
+            .upsert(covariates, {
+              onConflict: "province_id,origin_date,target_date,source",
+            });
+          if (error) {
+            errors.push(`covariates ${province.province_id}: ${error.message}`);
+          } else {
+            forecastCovariateCount += covariates.length;
+          }
+        } catch (error) {
+          errors.push(`covariates ${province.province_id}: ${String(error)}`);
         }
-      } catch (error) {
-        errors.push(`covariates ${province.province_id}: ${String(error)}`);
       }
     }
 
     const airFinishedMs = Date.now();
+    const airState = sourceStatus(
+      errors,
+      "air ",
+      airCursorAfter,
+      currentHourMs,
+    );
+    const weatherState = sourceStatus(
+      errors,
+      "wx ",
+      weatherCursorAfter,
+      currentHourMs,
+    );
     await setSyncState(
       supabase,
       "pm25_sync",
-      errors.some((error) => error.startsWith("air")) ? "partial" : "success",
+      airState.status,
       airRows,
       airFinishedMs - airStartedMs,
-      null,
+      airState.error,
+      airCursorAfter,
     );
     await setSyncState(
       supabase,
       "weather_sync",
-      errors.some((error) => error.startsWith("wx")) ? "partial" : "success",
+      weatherState.status,
       weatherRows,
       airFinishedMs - airStartedMs,
-      null,
+      weatherState.error,
+      weatherCursorAfter,
     );
+    if (airState.status === "stale" && airState.error) {
+      errors.push(`air ${airState.error}`);
+    }
+    if (weatherState.status === "stale" && weatherState.error) {
+      errors.push(`wx ${weatherState.error}`);
+    }
 
     const hotspotStartedMs = Date.now();
     let hotspotRows = 0;
@@ -442,14 +447,15 @@ Deno.serve(async () => {
           const latitude = Number.parseFloat(columns[latitudeIndex]);
           const longitude = Number.parseFloat(columns[longitudeIndex]);
           if (Number.isNaN(latitude) || Number.isNaN(longitude)) continue;
-          const frp =
-            frpIndex >= 0 ? Number.parseFloat(columns[frpIndex]) || 0 : 0;
-          const confidence =
-            confidenceIndex >= 0 ? columns[confidenceIndex] : "";
-          const observedDate =
-            dateIndex >= 0
-              ? columns[dateIndex]
-              : new Date().toISOString().slice(0, 10);
+          const frp = frpIndex >= 0
+            ? Number.parseFloat(columns[frpIndex]) || 0
+            : 0;
+          const confidence = confidenceIndex >= 0
+            ? columns[confidenceIndex]
+            : "";
+          const observedDate = dateIndex >= 0
+            ? columns[dateIndex]
+            : new Date().toISOString().slice(0, 10);
           let nearestProvince = "";
           let nearestDistance = Number.POSITIVE_INFINITY;
           for (const candidate of provinces) {
@@ -509,25 +515,27 @@ Deno.serve(async () => {
           supabase,
           "hotspot_sync",
           errors.some(
-            (error) =>
-              error.startsWith("firms") || error.startsWith("hotspot"),
-          )
+              (error) =>
+                error.startsWith("firms") || error.startsWith("hotspot"),
+            )
             ? "partial"
             : "success",
           hotspotRows,
           Date.now() - hotspotStartedMs,
           null,
+          null,
         );
-      } catch (error) {
+      } catch {
         await setSyncState(
           supabase,
           "hotspot_sync",
           "error",
           0,
           Date.now() - hotspotStartedMs,
-          String(error),
+          "FIRMS source unavailable",
+          null,
         );
-        errors.push(`hotspot: ${String(error)}`);
+        errors.push("hotspot: FIRMS source unavailable");
       }
     } else {
       await setSyncState(
@@ -537,18 +545,37 @@ Deno.serve(async () => {
         0,
         0,
         "FIRMS_MAP_KEY not set",
+        null,
       );
     }
 
-    const { data: pipeline, error: pipelineError } =
-      await supabase.rpc("fn_daily_pipeline");
-    if (pipelineError) errors.push(`pipeline: ${pipelineError.message}`);
+    let runPipeline = false;
+    if (request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      runPipeline = body?.run_pipeline === true;
+    }
+    let pipeline: Record<string, unknown> = {
+      status: "skipped",
+      reason: "ingestion_only",
+    };
+    if (runPipeline) {
+      const { data, error: pipelineError } = await supabase.rpc(
+        "fn_daily_pipeline",
+      );
+      if (pipelineError) errors.push(`pipeline: ${pipelineError.message}`);
+      else pipeline = data ?? { status: "unknown" };
+    }
 
     const alertDetails = {
       air_rows: airRows,
       weather_rows: weatherRows,
       hotspot_rows: hotspotRows,
       forecast_covariate_rows: forecastCovariateCount,
+      air_cursor_before: airCursorBefore,
+      air_cursor_after: airCursorAfter,
+      weather_cursor_before: weatherCursorBefore,
+      weather_cursor_after: weatherCursorAfter,
+      pipeline_requested: runPipeline,
       pipeline,
     };
     await updatePipelineAlert(supabase, errors, alertDetails);
@@ -558,9 +585,9 @@ Deno.serve(async () => {
       finished_at: new Date().toISOString(),
       status: errors.length ? "partial" : "success",
       duration_ms: Date.now() - startedMs,
-      records_in: airRows + weatherRows + hotspotRows + forecastCovariateCount,
-      records_out:
-        (pipeline?.daily_rows_built ?? 0) + (pipeline?.forecast_rows ?? 0),
+      records_in: airRows + weatherRows + hotspotRows,
+      records_out: Number(pipeline?.daily_rows_built ?? 0) +
+        Number(pipeline?.fallback_forecast_rows ?? 0),
       error_msg: errors.length ? errors.slice(0, 5).join(" | ") : null,
       meta: alertDetails,
     });
@@ -571,6 +598,8 @@ Deno.serve(async () => {
       weather_rows: weatherRows,
       hotspot_rows: hotspotRows,
       forecast_covariate_rows: forecastCovariateCount,
+      air_cursor: airCursorAfter,
+      weather_cursor: weatherCursorAfter,
       pipeline,
       errors: errors.slice(0, 10),
     });
@@ -583,4 +612,5 @@ Deno.serve(async () => {
     );
     return Response.json({ ok: false, error: message }, { status: 500 });
   }
-});
+}
+Deno.serve(handle);

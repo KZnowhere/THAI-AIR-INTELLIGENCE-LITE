@@ -117,3 +117,31 @@ test("bootstrap and superseded candidates cannot be replayed as migrations", () 
   );
   assert.ok(migrationFiles.every((file) => /^\d{14}_.+\.sql$/.test(file)));
 });
+
+test("deferred forecast storage is outside the deployable history", () => {
+  const folder = path.join(root, "supabase/proposals");
+  const deferred = JSON.parse(fs.readFileSync(path.join(folder, "deferred.json"), "utf8"));
+  const files = fs.readdirSync(folder).filter(file => file.endsWith(".sql")).sort();
+  assert.deepEqual(files, Object.keys(deferred).sort());
+  for (const file of files) {
+    assert.match(file, /^\d{14}_\w+\.sql$/);
+    const name = file.slice(15, -4);
+    assert.ok(!baseline.migrations.some(([v, n]) => v === file.slice(0, 14) || n === name));
+    assert.ok(!fs.existsSync(path.join(root, "supabase/migrations", file)));
+    const sql = fs.readFileSync(path.join(folder, file), "utf8").replace(/\r\n/g, "\n");
+    assert.equal(crypto.createHash("sha256").update(sql).digest("hex"), deferred[file]);
+  }
+});
+
+test("remote statements cover the repository era, including remote-only maintenance", () => {
+  const expected = baseline.migrations.map(([v]) => v).filter(v => v >= baseline.repository_history_start);
+  assert.deepEqual(Object.keys(baseline.remote_statement_md5).sort(), expected);
+  for (const v of expected) {
+    assert.match(baseline.remote_statement_md5[v], /^[a-f0-9]{32}$/);
+  }
+  for (const [v, digest] of Object.entries(baseline.repository_statement_md5)) {
+    if (!baseline.repository_migration_aliases[v]) {
+      assert.equal(digest, baseline.remote_statement_md5[v]);
+    }
+  }
+});
