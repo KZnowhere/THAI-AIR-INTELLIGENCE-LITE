@@ -39,9 +39,35 @@ jobs:
         continue-on-error: true
         run: npm audit --audit-level=high
       - run: pip install -r requirements.txt
-      - run: pip install -r training/requirements.txt
+      - run: python -c "import numpy, api.ml.forecast; assert numpy.__version__ == '1.26.4'"
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: training/.python-version
+      - run: python -m pip install -r training/requirements.txt
+      - run: python -m training.environment
       - run: npm run pycompile
       - run: python -m pytest -q tests_py
       - run: python -m unittest discover -s tests -p 'test_*.py'
       - run: python -m json.tool package.json >/dev/null
       - run: python -m json.tool package-lock.json >/dev/null
+
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rehearse registry rollback in a disposable PostgreSQL cluster
+        run: |
+          docker run --rm --network none --user postgres \
+            -v "$PWD/supabase:/src:ro" postgres:16 bash -euc '
+              cd /tmp
+              initdb -D /tmp/testdb --auth=trust --no-locale -E UTF8
+              pg_ctl -D /tmp/testdb -o "-k /tmp" -w start
+              psql -h /tmp -X -v ON_ERROR_STOP=1 -f /src/tests/ss07-rollback.sql
+            '
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Check ingestion with simulated upstream responses
+        run: |
+          deno test --config supabase/functions/daily-sync/deno.json supabase/functions/tests

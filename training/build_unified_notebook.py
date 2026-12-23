@@ -10,6 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+from training.environment import PYTHON, training_pins
 from training.unified_config import DEFAULT_SETTINGS
 from training.unified_source import FILES, ROOT, source_digest
 
@@ -48,6 +49,11 @@ def build(revision=None):
     book["metadata"]["unified_training"] = dict(
         source_sha256=source, commit=revision, bundle_sha256=digest
     )
+    abi = book["cells"][1]
+    pins = training_pins()
+    text = "".join(abi["source"]).replace("TRAINING_PYTHON_PLACEHOLDER", repr(PYTHON))
+    abi["source"] = text.replace("TRAINING_PINS_PLACEHOLDER", repr(pins)).splitlines(True)
+    book["metadata"]["unified_training"].update(python=".".join(map(str, PYTHON)), pins=pins)
     form = book["cells"][11]
     seen = set()
     for i, line in enumerate(form["source"]):

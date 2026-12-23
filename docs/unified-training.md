@@ -15,7 +15,7 @@ The 24-cell Colab and the monthly job call the same Python stages. The notebook 
 
 ## Run offline checks and build the notebook
 
-Use a fresh Python 3.12 environment from the repository root. The installation and tests below do not need database credentials.
+Use a fresh Python 3.13 environment from the repository root. The installation and tests below do not need database credentials.
 
 ```bash
 python -m pip install -r training/requirements.txt
@@ -23,7 +23,7 @@ python -m pytest -q tests_py
 python -m training.build_unified_notebook train_models_pm25.ipynb --revision "$(git rev-parse HEAD)"
 ```
 
-Build from a clean checkout. The builder writes a new path and refuses to overwrite a file. Edit the Python stages, then rebuild the notebook. The template only supplies the UI, runtime setup, and calls into those stages. Cell 01 can require a session restart after installing the pinned packages. A Colab Python 3.13 environment uses NumPy 2.2.6, so choose 3.12 for a matching numerical environment. Only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are required in Colab Secrets. Do not put credentials in a cell or JSON settings.
+Build from a clean checkout. The builder writes a new path and refuses to overwrite a file. Edit the Python stages, then rebuild the notebook. The template only supplies the UI, runtime setup, and calls into those stages. Cell 01 can require a session restart after installing the pinned packages. Use Python 3.13 and NumPy 2.2.6 for both Colab and the monthly job. The builder reads `training/.python-version` and `training/requirements.txt`. Run `python -m training.environment` before training. Inference retains its separate lightweight dependencies. Only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are required in Colab Secrets. Do not put credentials in a cell or JSON settings.
 
 ## Training and decisions
 
@@ -64,3 +64,18 @@ The acknowledgements are operator attestations. The code checks the receipt fiel
 ## Reproduce the offline parity check
 
 Run `python -m scripts.check_unified_parity` from the project root in the training environment. It starts two Python workers and requires more time and memory than the unit tests. One uses the freshly built notebook bundle in isolation, the other the monthly runner. The fixture supplies identical synthetic splits, reduced tree counts and a mocked runtime capability response. It compares model output arrays, the metric table without UUIDs, decisions and the proposed release actions exactly. It makes no network requests. The database reconciliation is tested separately. A passing check does not grant production approval.
+
+### Verify dry-run evidence offline
+
+Keep the monthly decision JSON, evaluation ZIP and Cell 24 preview ZIP together.
+From the exact source checkout used for the run, execute
+`python -m scripts.verify_monthly_preview training/artifacts/evidence`.
+The scheduled preview path also performs this check before reporting success.
+It reads no credentials and does not issue approval receipts. It verifies the
+evaluation manifest, selection digest and plan bindings, all 40 unique actions,
+paired evidence for proposed replacements, and locked release controls.
+A valid HOLD is a successful check. An evaluation ZIP alone cannot establish
+the plan or the active run. For an independent read-only registry and forecast
+snapshot run `supabase/tests/ss07-observe.sql` with an authorized database reader.
+The rollback exercise in `supabase/tests/ss07-rollback.sql` is restricted to a
+fresh local PostgreSQL cluster and rolls back its entire fixture.
