@@ -42,11 +42,13 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: training/.python-version
           cache: pip
           cache-dependency-path: training/requirements.txt
 
       - run: python -m pip install --requirement training/requirements.txt
+
+      - run: python -m training.environment
 
       - name: Validate server-side secrets
         shell: bash

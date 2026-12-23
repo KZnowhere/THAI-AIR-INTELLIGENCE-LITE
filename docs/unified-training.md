@@ -15,7 +15,7 @@ The 24-cell Colab and the monthly job call the same Python stages. The notebook 
 
 ## Run offline checks and build the notebook
 
-Use a fresh Python 3.12 environment from the repository root. The installation and tests below do not need database credentials.
+Use a fresh Python 3.13 environment from the repository root. The installation and tests below do not need database credentials.
 
 ```bash
 python -m pip install -r training/requirements.txt
@@ -23,7 +23,7 @@ python -m pytest -q tests_py
 python -m training.build_unified_notebook train_models_pm25.ipynb --revision "$(git rev-parse HEAD)"
 ```
 
-Build from a clean checkout. The builder writes a new path and refuses to overwrite a file. Edit the Python stages, then rebuild the notebook. The template only supplies the UI, runtime setup, and calls into those stages. Cell 01 can require a session restart after installing the pinned packages. A Colab Python 3.13 environment uses NumPy 2.2.6, so choose 3.12 for a matching numerical environment. Only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are required in Colab Secrets. Do not put credentials in a cell or JSON settings.
+Build from a clean checkout. The builder writes a new path and refuses to overwrite a file. Edit the Python stages, then rebuild the notebook. The template only supplies the UI, runtime setup, and calls into those stages. Cell 01 can require a session restart after installing the pinned packages. Use Python 3.13 and NumPy 2.2.6 for both Colab and the monthly job. The builder reads `training/.python-version` and `training/requirements.txt`. Run `python -m training.environment` before training. Inference retains its separate lightweight dependencies. Only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are required in Colab Secrets. Do not put credentials in a cell or JSON settings.
 
 ## Training and decisions
 
