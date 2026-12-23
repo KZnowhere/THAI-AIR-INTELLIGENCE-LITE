@@ -1,6 +1,6 @@
 # Unified evaluation and serving
 
-The Unified v3 notebook exports 20 pairs of residual regressors and two pooled classifiers. The forecast service only reads active registry rows. The report and the winner list have no authority to activate a model.
+The [Unified v4 notebook](unified-training.md) exports 20 pairs of residual regressors and two pooled classifiers. The forecast service only reads active registry rows. The report and the winner list have no authority to activate a model.
 
 | Task | Candidate | Serving scope |
 | --- | --- | --- |
@@ -21,15 +21,15 @@ Deploy the reviewed runtime before using the new registration flow. The capabili
 
 The new families use `esanairligence-unified-v2` in compressed JSON. XGBoost uses numeric gbtree splits, zero initial bias, a squared-error objective, float32 comparisons and accumulation, then the fitted correction to persistence. Logistic Regression uses the training scaler, coefficient matrix, intercepts and ordered class IDs with normalized probabilities. Missing classes receive zero probability. The server uses NumPy and never loads joblib.
 
-The same evaluator source is embedded in Colab and its SHA-256 is advertised by `/api/ml/capabilities`. Refresh the embedded source and its digest together when changing the evaluator. A new family remains on hold if the checked build cannot be verified. Old v1 challenger previews have no deployment binding. Train a fresh v3 preview to produce run-bound artifacts. Keep existing tree and legacy models readable for rollback.
+The same evaluator source is embedded in Colab and its SHA-256 is advertised by `/api/ml/capabilities`. Refresh the embedded source and its digest together when changing the evaluator. A new family remains on hold if the checked build cannot be verified. Old v1 challenger previews have no deployment binding. Train a fresh v4 preview to produce run-bound artifacts. Keep existing tree and legacy models readable for rollback.
 
-A failed regressor uses the existing recent-observation mean fallback. Classifier failures and unsupported horizons use the regression-derived class. Fallback rows omit identifiers for the model that did not serve. Existing weather adjustments and clipping still apply after model evaluation. The monthly job can evaluate new active families as champions. Its training candidates, schedule and promotion policy stay unchanged.
+A failed regressor uses the existing recent-observation mean fallback. Classifier failures and unsupported horizons use the regression-derived class. Fallback rows omit identifiers for the model that did not serve. Existing weather adjustments and clipping still apply after model evaluation. The monthly job can evaluate new active families as champions. The monthly schedule uses the shared training stages in preview mode.
 
 ## Review a run
 
 1. Start the notebook with PREVIEW and LOCKED. Retain the exact training UUID and inspect SUMMARY_TH.html, the selection manifest and evidence files. Both residual candidates use validation for calibration. Rank by equal-weight validation MAE across the seven horizons in each province and the equally weighted mean of seven fixed-five regional validation Macro F1 scores. Keep the original on ties. The historical period has been inspected previously. Treat it as descriptive with the existing release checks, never rerank on it.
 2. Check the deployed capability fingerprint and build, canonical source parity, candidate-specific metrics, native parity and the 40 actions in the separate preview ZIP. The current baseline waiver remains explicit in the evidence. CUSTOM is preview-only. A held winner retains the prior model or fallback. If the deployment changes, repeat selection and preview in the same training session.
-3. For an authorized release use the exact reviewed ID and the existing manual workflow in Cells 02, 02A and 27. REGISTER only creates inactive entries. Verify registry identity, artifact counts and storage checksums. Before ACTIVATE, exercise real staging E2E and rollback, then provide the two existing attestations. Check the activation receipt and active-row readback. Preserve the activation ID for the existing rollback RPC.
+3. For an authorized release use the exact reviewed ID and the existing manual workflow in Cells 02, 02A and 24. REGISTER only creates inactive entries. Verify registry identity, artifact counts and storage checksums. Before ACTIVATE, exercise real staging E2E and rollback, then provide the two existing attestations. Check the activation receipt and active-row readback. Preserve the activation ID for the existing rollback RPC.
 4. Verify the actual issued forecasts separately against later references. Do not equate a replay, local parity test or a mock activation with a production measurement.
 
 ## Reproduce an older evaluation

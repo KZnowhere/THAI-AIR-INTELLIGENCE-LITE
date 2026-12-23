@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Train and compare without any Production activation
+        description: Preview only. False requests manual review on main and never grants approval.
         required: true
         default: true
         type: boolean
@@ -23,13 +23,18 @@ concurrency:
 jobs:
   retrain-evaluate-promote:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
+    if: github.ref == 'refs/heads/main'
     outputs:
       promoted: ${{ steps.monthly.outputs.promoted }}
       run_id: ${{ steps.monthly.outputs.run_id }}
-      champion_run_id: ${{ steps.monthly.outputs.champion_run_id }}
+      selected: ${{ steps.monthly.outputs.selected }}
       activation_status: ${{ steps.monthly.outputs.activation_status }}
     env:
+      MPLBACKEND: Agg
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+      PM25_REVIEW_ENABLED: ${{ vars.PM25_REVIEW_ENABLED }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
     steps:
@@ -52,62 +57,59 @@ jobs:
             echo "::error::Missing SUPABASE_SERVICE_ROLE_KEY"; exit 1;
           }
 
-      - name: Fresh DB-only v6 D+1-D+7 train, evaluate, safe promote
+      - name: Unified training, paired comparison and release preview
         id: monthly
+        env:
+          REQUEST_REVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
         shell: bash
         run: |
           set -euo pipefail
-          args=(--artifact-dir training/artifacts)
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
-            args+=(--dry-run)
-          fi
-          python -u -m training.train_models_pm25_v6 "${args[@]}" | tee monthly-retrain.log
-          python - <<'PY' >> "$GITHUB_OUTPUT"
+          mode=--dry-run
+          if [[ "$REQUEST_REVIEW" == "true" ]]; then mode=--await-approval; fi
+          python -u -m training.unified_monthly "$mode"
+          python - <<'PYTHON' >> "$GITHUB_OUTPUT"
           import json
           from pathlib import Path
-          payload = json.loads(Path("training/artifacts/monthly_promotion.json").read_text())
-          print(f"promoted={'true' if payload.get('promoted') else 'false'}")
-          print(f"run_id={payload['run_id']}")
-          print(f"champion_run_id={payload['champion_run_id']}")
+          from uuid import UUID
+          payload = json.loads(Path("training/artifacts/evidence/monthly_promotion.json").read_text())
+          promoted = (payload["promoted"] is True and payload["dry_run"] is False
+                      and payload["activation_status"] == "ACTIVATED_AND_VERIFIED"
+                      and bool(payload["activation_id"]))
+          print(f"promoted={str(promoted).lower()}")
+          print(f"run_id={UUID(payload['run_id'])}")
+          print(f"selected={int(payload['selected'])}")
           print(f"activation_status={payload['activation_status']}")
-          PY
+          PYTHON
 
-      - name: Upload monthly audit evidence
+      - name: Upload evaluation and release evidence only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pm25-monthly-retrain-${{ github.run_id }}
+          name: pm25-unified-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            training/artifacts/
-            monthly-retrain.log
+            training/artifacts/evidence/Esanairligence_Unified_*.zip
+            training/artifacts/evidence/Esanairligence_Preview_*.zip
+            training/artifacts/evidence/monthly_promotion.json
           if-no-files-found: warn
           retention-days: 14
 
       - name: Write monthly decision summary
         if: always()
-        shell: bash
         run: |
           {
-            echo "## PM2.5 monthly champion/challenger — v6"
-            echo
-            echo "- Candidate run: \`${{ steps.monthly.outputs.run_id }}\`"
-            echo "- Previous champion: \`${{ steps.monthly.outputs.champion_run_id }}\`"
-            echo "- Promoted: \`${{ steps.monthly.outputs.promoted }}\`"
-            echo "- Activation status: \`${{ steps.monthly.outputs.activation_status }}\`"
-            echo "- Training source of truth: \`Supabase training_daily_summary_v3\` only."
-            echo "- Open-Meteo archive requests during retraining: \`0\`."
-            echo "- LightGBM correction strength is selected independently for D+1 through D+7."
-            echo "- Province-local and regional pooled regressors compete on Validation only."
-            echo "- Random Forest tuning emphasizes Classes 2–3 while guarding Classes 4–5."
-            echo "- Regression auto-promotion requires strict 20/20 eligibility."
-            echo "- Classification must pass the reviewed absolute deployment thresholds."
-            echo "- Champion and challenger are compared on the same latest 365-day D+1–D+7 holdout."
-            echo "- Activation is atomic; a rejected challenger makes no Registry/Storage write."
+            echo "## PM2.5 unified monthly training"
+            echo "- Candidate run ${{ steps.monthly.outputs.run_id }}"
+            echo "- Release slots passing review gates ${{ steps.monthly.outputs.selected }}"
+            echo "- Status ${{ steps.monthly.outputs.activation_status }}"
+            echo "- Promoted ${{ steps.monthly.outputs.promoted }}"
+            echo "- Training data comes from Supabase training_daily_summary_v3 with hourly and daily QA."
+            echo "- Validation selects 20 regressors and one pooled classifier over D+1–7."
+            echo "- Historical replay is retrospective. Compare only complete, paired post-fit dates."
           } >> "$GITHUB_STEP_SUMMARY"
 
   forecast-after-promotion:
     needs: retrain-evaluate-promote
-    if: needs.retrain-evaluate-promote.outputs.promoted == 'true'
+    if: github.event_name == 'workflow_dispatch' && needs.retrain-evaluate-promote.outputs.promoted == 'true' && needs.retrain-evaluate-promote.outputs.activation_status == 'ACTIVATED_AND_VERIFIED'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: production
