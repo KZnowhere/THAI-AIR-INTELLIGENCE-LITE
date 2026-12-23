@@ -69,6 +69,9 @@ jobs:
           mode=--dry-run
           if [[ "$REQUEST_REVIEW" == "true" ]]; then mode=--await-approval; fi
           python -u -m training.unified_monthly "$mode"
+          if [[ "$mode" == "--dry-run" ]]; then
+            python -m scripts.verify_monthly_preview training/artifacts/evidence
+          fi
           python - <<'PYTHON' >> "$GITHUB_OUTPUT"
           import json
           from pathlib import Path

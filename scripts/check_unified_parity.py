@@ -182,6 +182,9 @@ else:
 
     with patch.object(u, "load_data"), patch.object(u, "prepare_split"):
         out = monthly(u, Path(u.root) / "evidence", settings=settings)
+    from scripts.verify_monthly_preview import verify
+
+    verify(Path(u.root) / "evidence")
     assert out["activation_status"] in ("PREVIEW_ONLY", "HOLD") and not out["promoted"]
 if (
     len(u.U_METRICS),

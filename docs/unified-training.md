@@ -64,3 +64,18 @@ The acknowledgements are operator attestations. The code checks the receipt fiel
 ## Reproduce the offline parity check
 
 Run `python -m scripts.check_unified_parity` from the project root in the training environment. It starts two Python workers and requires more time and memory than the unit tests. One uses the freshly built notebook bundle in isolation, the other the monthly runner. The fixture supplies identical synthetic splits, reduced tree counts and a mocked runtime capability response. It compares model output arrays, the metric table without UUIDs, decisions and the proposed release actions exactly. It makes no network requests. The database reconciliation is tested separately. A passing check does not grant production approval.
+
+### Verify dry-run evidence offline
+
+Keep the monthly decision JSON, evaluation ZIP and Cell 24 preview ZIP together.
+From the exact source checkout used for the run, execute
+`python -m scripts.verify_monthly_preview training/artifacts/evidence`.
+The scheduled preview path also performs this check before reporting success.
+It reads no credentials and does not issue approval receipts. It verifies the
+evaluation manifest, selection digest and plan bindings, all 40 unique actions,
+paired evidence for proposed replacements, and locked release controls.
+A valid HOLD is a successful check. An evaluation ZIP alone cannot establish
+the plan or the active run. For an independent read-only registry and forecast
+snapshot run `supabase/tests/ss07-observe.sql` with an authorized database reader.
+The rollback exercise in `supabase/tests/ss07-rollback.sql` is restricted to a
+fresh local PostgreSQL cluster and rolls back its entire fixture.
