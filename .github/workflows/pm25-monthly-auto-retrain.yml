@@ -102,6 +102,7 @@ jobs:
             echo "- Release slots passing review gates ${{ steps.monthly.outputs.selected }}"
             echo "- Status ${{ steps.monthly.outputs.activation_status }}"
             echo "- Promoted ${{ steps.monthly.outputs.promoted }}"
+            echo "- Training data comes from Supabase training_daily_summary_v3 with hourly and daily QA."
             echo "- Validation selects 20 regressors and one pooled classifier over D+1–7."
             echo "- Historical replay is retrospective. Compare only complete, paired post-fit dates."
           } >> "$GITHUB_STEP_SUMMARY"

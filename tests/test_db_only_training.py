@@ -34,7 +34,7 @@ class DbOnlyTrainingContractTests(unittest.TestCase):
         self.assertIn("prepare_db_training_data", source)
         self.assertIn('"network_archive_reads"', source)
 
-    def test_monthly_workflow_uses_canonical_v5_6_4_and_no_archive_cache(self) -> None:
+    def test_monthly_workflow_uses_unified_db_only_runner_and_no_archive_cache(self) -> None:
         workflow = (ROOT / ".github/workflows/pm25-monthly-auto-retrain.yml").read_text(
             encoding="utf-8"
         )
@@ -42,10 +42,15 @@ class DbOnlyTrainingContractTests(unittest.TestCase):
         self.assertNotIn("open-meteo-monthly", workflow)
         self.assertNotIn("archive-cache-dir", workflow)
         self.assertIn("Supabase training_daily_summary_v3", workflow)
-        self.assertTrue(
-            "training.train_models_pm25_v6" in workflow
-            or "training.train_models_pm25_v5_6_4" in workflow
-        )
+        self.assertIn('python -u -m training.unified_monthly "$mode"', workflow)
+        self.assertNotIn("training.train_models_pm25_v6", workflow)
+        self.assertNotIn("training.train_models_pm25_v5_6_4", workflow)
+        config = (ROOT / "training/unified_config.py").read_text(encoding="utf-8")
+        self.assertIn('self.V580_TRAINING_VIEW = "training_daily_summary_v3"', config)
+        source = (ROOT / "training/unified_data.py").read_text(encoding="utf-8")
+        self.assertIn("self.OBSERVED_VIEW = self.V580_TRAINING_VIEW", source)
+        self.assertIn("sb.table(self.OBSERVED_VIEW)", source)
+        self.assertNotIn("fetch_archive_daily", source)
         self.assertNotIn("python -u -m training.monthly_auto_retrain", workflow)
 
     def test_archive_contract_preserves_requested_window_and_source_gap(self) -> None:
