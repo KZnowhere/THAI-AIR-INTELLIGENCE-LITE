@@ -23,6 +23,8 @@ def source_bundle():
             "api/ml/__init__.py",
             "training/__init__.py",
             *FILES,
+            # Presentation-only module is covered by bundle SHA, not training/release SHA.
+            "training/academic_report_v4.py",
         ):
             payload = (
                 b""
@@ -93,3 +95,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with args.destination.open("x", encoding="utf-8") as dst:
         json.dump(build(args.revision), dst, ensure_ascii=False, indent=1)
+
